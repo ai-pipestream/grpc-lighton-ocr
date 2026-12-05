@@ -76,8 +76,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: bufbuild/buf-action@v1
         with:
-          version: 1.71.0
-          checksum: d3de2838c68a5759ca276884254bc70df4e4ad185d6ed5f65f327b6ce6363eab
+          version: 1.76.0
+          checksum: a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
           lint: true
           format: true
           breaking: false
