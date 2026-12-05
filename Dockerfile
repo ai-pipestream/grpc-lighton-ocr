@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.28
+# syntax=docker/dockerfile:1.29
 # CPU-only native LightOnOCR 0.8B. Weights remain external, read-only.
 # No-engine smoke checks explicitly select diagnostic mode.
 # The runtime base is ubuntu:26.04, the same default the other C++ collectors

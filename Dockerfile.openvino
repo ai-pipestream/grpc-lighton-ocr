@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.28
+# syntax=docker/dockerfile:1.29
 # Intel GPU image (LIGHTON_OPENVINO=ON): the text model on llama.cpp's ggml
 # OpenVINO backend, the vision encoder as an OpenVINO model run through the
 # OpenVINO runtime. linux/amd64 only. Weights remain external and read-only,
