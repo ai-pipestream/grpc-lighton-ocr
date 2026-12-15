@@ -10,8 +10,14 @@ string(REPLACE "// backend buffer type" [=[
 using lighton_observer = void (*)(ggml_backend_t, ggml_tensor *, void *);
 static thread_local lighton_observer lighton_observe = nullptr;
 static thread_local void * lighton_observe_data = nullptr;
+// Sticky for one inference, even if a native helper retries a failed graph.
+static thread_local bool lighton_failed = false;
 extern "C" {
+GGML_API bool lighton_ggml_submission_failed();
+GGML_API void lighton_ggml_set_observer(lighton_observer observer, void * data);
+GGML_API bool lighton_ggml_submission_failed() { return lighton_failed; }
 GGML_API void lighton_ggml_set_observer(lighton_observer observer, void * data) {
+    lighton_failed = false;
     lighton_observe = observer;
     lighton_observe_data = data;
 }
@@ -48,10 +54,29 @@ string(REPLACE "                ggml_backend_synchronize(split_backend);"
 string(REPLACE [=[                if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                     break;
                 }]=] [=[                if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
-                    // Drain every backend before decoder rollback or request cleanup.
-                    ggml_backend_sched_synchronize(sched);
                     return GGML_STATUS_ABORTED;
                 }]=] _text "${_text}")
+
+# Drain on the common exit, including direct backend errors with and without
+# an eval callback. The caller may immediately roll back or free graph data.
+set(_submit [=[    if (!sched->is_alloc) {
+        if (!ggml_backend_sched_alloc_graph(sched, graph)) {
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+    }
+
+    return ggml_backend_sched_compute_splits(sched);]=])
+string(FIND "${_text}" "${_submit}" _submit_pos)
+if(_submit_pos EQUAL -1)
+  message(FATAL_ERROR "GGML scheduler submission changed; review failure cleanup")
+endif()
+string(REPLACE "${_submit}" [=[    const auto status = !sched->is_alloc && !ggml_backend_sched_alloc_graph(sched, graph)
+        ? GGML_STATUS_ALLOC_FAILED : ggml_backend_sched_compute_splits(sched);
+    if (status != GGML_STATUS_SUCCESS) {
+        lighton_failed = true;
+        ggml_backend_sched_synchronize(sched);
+    }
+    return status;]=] _text "${_text}")
 set(_generated "${CMAKE_CURRENT_BINARY_DIR}/observed-ggml-backend.cpp")
 file(WRITE "${_generated}" "${_text}")
 get_target_property(_sources ggml-base SOURCES)

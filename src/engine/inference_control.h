@@ -70,6 +70,20 @@ template<class Call> auto checked_native_call(Control& control, Call&& call) {
   control.check();
   return status;
 }
+// A failed graph can leave only the earlier splits in the counters. Keep
+// partial tokens and the typed failure, but do not certify that prefix or
+// let it replace the last complete service observation.
+template<class Verify>
+void finalize_placement(NativeResult& result, NativePlacementPair& last, std::mutex& mutex, Verify verify) {
+  if (result.finish == NativeFinish::deadline || result.finish == NativeFinish::engine_error) {
+    result.placement = {};
+    return;
+  }
+  result.placement = verify();
+  std::lock_guard lock(mutex);
+  last = result.placement;
+}
+
 inline NativeFinish terminal_finish(Control& control, bool complete) {
   control.check();
   return complete ? NativeFinish::end_token : NativeFinish::token_limit;

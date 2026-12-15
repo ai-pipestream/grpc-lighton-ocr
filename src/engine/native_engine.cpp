@@ -19,6 +19,7 @@
 #include "mtmd-helper.h"
 #include "stb_image.h"
 #include "vision/openvino_encoder.h"
+extern "C" bool lighton_ggml_submission_failed();
 extern "C" void lighton_ggml_set_observer(
     void (*observer)(ggml_backend_t, ggml_tensor*, void*), void* data);
 namespace lighton {
@@ -384,12 +385,10 @@ NativeResult NativeEngine::infer(std::string_view bytes, uint32_t max_tokens, fl
   impl_->generate(bitmap.get(), max_tokens, temperature, control, result);
   // Includes every decode step and partial-output exits. Never publish a
   // rejected page or let an interrupted request overwrite startup evidence.
-  impl_->require_device_placement();
-  result.placement = impl_->snapshot();
-  {
-    std::lock_guard placement_lock(impl_->placement_mutex);
-    impl_->last = result.placement;
-  }
+  detail::finalize_placement(result, impl_->last, impl_->placement_mutex, [&] {
+    impl_->require_device_placement();
+    return impl_->snapshot();
+  });
   return result;
 }
 // Vision encode, prefill and sampling for one decoded page. Fills result and
@@ -436,7 +435,8 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
     if (ctx == nullptr) throw std::runtime_error("native decoder context failed");
     control.check();
     llama_pos past = 0;
-    if (detail::checked_native_call(control, [&] { return prefill(ctx, chunks.get(), &past); })) {
+    if (detail::checked_native_call(control, [&] { return prefill(ctx, chunks.get(), &past); }) ||
+        lighton_ggml_submission_failed()) {
       throw std::runtime_error("native multimodal prefill failed");
     }
     if (observe_native) {
@@ -497,7 +497,7 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
       ++past;
       if (detail::checked_native_call(control, [&] {
             return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-          })) {
+          }) || lighton_ggml_submission_failed()) {
         result.finish = NativeFinish::engine_error;
         return;
       }

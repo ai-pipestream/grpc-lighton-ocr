@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+extern "C" bool lighton_ggml_submission_failed();
 extern "C" void lighton_ggml_set_observer(void (*)(ggml_backend_t, ggml_tensor*, void*), void*);
 using namespace lighton;
 using namespace lighton::detail;
@@ -24,14 +25,31 @@ struct Fake {
   bool queue_on_compute = false;
   Control* poll_control = nullptr;
   bool expire_on_compute = false;
+  Control* direct_abort = nullptr;
+  bool abort_called = false;
+  bool fail_compute = false;
   Fake() {
     backend.device = &device; backend.context = this;
-    backend.iface.graph_compute = [](ggml_backend_t b, ggml_cgraph*) {
+    backend.iface.graph_compute = [](ggml_backend_t b, ggml_cgraph* graph) {
       auto& f = *static_cast<Fake*>(b->context); ++f.computes;
       if (f.queue_on_compute) {
         // Model an outstanding cross-backend transfer. Only synchronize writes it.
         ggml_backend_tensor_copy_async(b, &f.peer->backend, f.copy_src, f.copy_dst);
         f.queue_on_compute = false;
+      }
+      if (f.fail_compute) return GGML_STATUS_FAILED;
+      if (f.direct_abort) {
+        // The real CPU backend checks this after computing a node. It can
+        // abort before the scheduler reaches its completion callback.
+        ggml_backend_cpu_set_n_threads(f.base, 1);
+        ggml_backend_cpu_set_abort_callback(f.base, [](void* data) {
+          auto& cpu = *static_cast<Fake*>(data);
+          cpu.abort_called = true;
+          return cpu.direct_abort->stop();
+        }, &f);
+        const auto status = ggml_backend_graph_compute_async(f.base, graph);
+        ggml_backend_cpu_set_abort_callback(f.base, nullptr, nullptr);
+        return status;
       }
       if (f.poll_control) {
         f.poll_control->next_poll = Clock::time_point::min();
@@ -51,7 +69,9 @@ struct Fake {
   ~Fake() { ggml_backend_free(base); }
 };
 struct Params { ggml_backend_sched_eval_callback cb_eval = nullptr; void* cb_eval_user_data = nullptr; };
-static void scheduler_case(bool observe, bool vision, bool deadline, bool mid) {
+enum class Stop { callback, cpu_abort, failure };
+static void scheduler_case(bool observe, bool vision, bool deadline, bool mid,
+                           Stop stop = Stop::callback, bool with_eval = true) {
   Fake a,b; a.peer=&b; b.peer=&a;
   a.device.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor* t) {
     return std::strcmp(ggml_get_name(t), "stage1") != 0;
@@ -61,11 +81,14 @@ static void scheduler_case(bool observe, bool vision, bool deadline, bool mid) {
   EvaluationControl evaluation;
   Params params;
   if (vision) evaluation.configure_vision(params); else evaluation.configure_decoder(params);
-  ggml_backend_sched_set_eval_callback(sched,params.cb_eval,params.cb_eval_user_data);
+  if (with_eval) ggml_backend_sched_set_eval_callback(sched,params.cb_eval,params.cb_eval_user_data);
   int observed=0;
-  lighton_ggml_set_observer(observe ? +[](ggml_backend_t, ggml_tensor*, void* p) { ++*static_cast<int*>(p); } : nullptr,&observed);
   // Reuse the same scheduler and callback state with a different graph size.
   for (int request=0;request<2;++request) {
+    lighton_ggml_set_observer(observe ? +[](ggml_backend_t, ggml_tensor*, void* p) {
+      ++*static_cast<int*>(p);
+    } : nullptr, &observed);
+    require(!lighton_ggml_submission_failed(), "failure leaked into a fresh inference");
     ggml_backend_sched_reset(sched);
     auto ctx=ggml_init({65536,nullptr,true});
     auto input=ggml_new_tensor_1d(ctx,GGML_TYPE_F32,request ? 19 : 8);
@@ -82,7 +105,7 @@ static void scheduler_case(bool observe, bool vision, bool deadline, bool mid) {
     ggml_backend_sched_set_tensor_backend(sched,n0,&a.backend);
     ggml_backend_sched_set_tensor_backend(sched,n1,&b.backend);
     ggml_backend_sched_set_tensor_backend(sched,n2,&a.backend);
-    Control control{Clock::now()+std::chrono::hours(1),[&]{return request==0 && !deadline && (!mid || a.computes>0);}};
+    Control control{Clock::now()+std::chrono::hours(1),[&]{return request==0 && stop!=Stop::failure && !deadline && (!mid || a.computes>0);}};
     if (request==0 && deadline && !mid) control.deadline=Clock::time_point::min();
     evaluation.active=&control;
     require(ggml_backend_sched_alloc_graph(sched,graph),"graph allocation failed");
@@ -90,22 +113,34 @@ static void scheduler_case(bool observe, bool vision, bool deadline, bool mid) {
     auto& copying = mid ? b : a;
     copying.copy_src=input;copying.copy_dst=copied;copying.queue_on_compute=request==0;
     a.poll_control=&control;a.expire_on_compute=request==0 && deadline && mid;
+    copying.direct_abort = request == 0 && stop == Stop::cpu_abort ? &control : nullptr;
+    copying.fail_compute = request == 0 && stop == Stop::failure;
     a.computes=b.computes=0;
     auto status=ggml_backend_sched_graph_compute_async(sched,graph);
     if (request==0) {
-      require(status==GGML_STATUS_ABORTED,"callback stop must abort submission");
+      require(status == (stop == Stop::failure ? GGML_STATUS_FAILED : GGML_STATUS_ABORTED),
+              "unsuccessful submission must preserve backend status");
+      if (stop == Stop::cpu_abort) require(copying.abort_called, "real CPU abort callback did not run");
       require(a.computes==1 && b.computes==(mid ? 1 : 0),"later splits must not execute");
       require(a.queued.empty() && b.queued.empty() && (mid ? a.copies : b.copies)==1,"all queues drained before caller cleanup");
       float value=0;ggml_backend_tensor_get(copied,&value,0,sizeof(value));
       require(value==7.f,"cross-backend copy must finish before rollback");
-      try { control.check(); require(false,"stopped control accepted"); }
-      catch(const EngineError& e) { require(e.kind==(deadline?EngineError::deadline:EngineError::cancelled),"wrong stop kind"); }
+      require(lighton_ggml_submission_failed(), "partial graph left placement evidence valid");
+      if (stop != Stop::callback && observe)
+        require(observed == 1, "only the successful first split should have been observed");
+      if (stop == Stop::failure) {
+        control.check();
+      } else {
+        try { control.check(); require(false,"stopped control accepted"); }
+        catch(const EngineError& e) { require(e.kind==(deadline?EngineError::deadline:EngineError::cancelled),"wrong stop kind"); }
+      }
     } else {
       require(status==GGML_STATUS_SUCCESS && a.computes==2 && b.computes==1,"different-size next request must run all splits");
       ggml_backend_sched_synchronize(sched);
+      require(!lighton_ggml_submission_failed(), "recovery marked failed");
       control.check();
     }
-    require(evaluation.vision_active==vision,"production stage callback not used");
+    if (with_eval) require(evaluation.vision_active==vision,"production stage callback not used");
     evaluation.active=nullptr; a.poll_control=nullptr;
     ggml_backend_sched_reset(sched);
     ggml_backend_buffer_free(buffer);ggml_free(ctx);
@@ -151,6 +186,11 @@ static void boundary_cases() {
 int main() {
   try {
     for(bool observe:{false,true})for(bool vision:{false,true})for(bool deadline:{false,true})for(bool mid:{false,true})scheduler_case(observe,vision,deadline,mid);
+    for (bool observe : {false, true}) for (bool with_eval : {false, true}) {
+      for (bool deadline : {false, true})
+        scheduler_case(observe, false, deadline, true, Stop::cpu_abort, with_eval);
+      scheduler_case(observe, false, false, true, Stop::failure, with_eval);
+    }
     boundary_cases();
     std::cout<<"PASS scheduler abort/drain/reuse, observation on/off, vision/decoder, cancellation/deadline, success and final-token boundaries\n";
   }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

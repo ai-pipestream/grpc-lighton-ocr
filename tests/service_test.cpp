@@ -169,14 +169,37 @@ int main() {
            "token limit retains recoverable document");
     expect(response.page_failure().generation_trace().text() == malformed.raw_text,
            "token limit retains raw output");
-    malformed.finish = lighton::NativeFinish::deadline;
-    response.Clear();
-    lighton::project_native_result(malformed, 1, locrv1::LIGHTON_MODEL_0_8B, 0, &response);
-    expect(response.page_failure().code() == locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT &&
-           response.page_failure().finish_reason() == locrv1::FINISH_REASON_DEADLINE,
-           "returned deadline has the same typed resource-limit mapping");
-    expect(response.page_failure().generation_trace().text() == malformed.raw_text,
-           "returned deadline retains current request output");
+    // Previous successful splits cannot certify a page whose last decode
+    // aborted. Do not even run the placement check on incomplete evidence.
+    std::mutex mutex;
+    lighton::NativePlacementPair last;
+    last.vision = last.decoder = {lighton::DeviceSpec::Backend::cuda, "last good", "CUDA0", true, false};
+    auto prefix = last;
+    prefix.vision.device_name = prefix.decoder.device_name = "incomplete";
+    for (auto finish : {lighton::NativeFinish::deadline, lighton::NativeFinish::engine_error}) {
+      malformed.finish = finish;
+      malformed.placement = prefix;
+      bool inspected = false;
+      lighton::detail::finalize_placement(malformed, last, mutex, [&] { inspected = true; return prefix; });
+      expect(!inspected && last.vision.device_name == "last good" && last.decoder.device_name == "last good" &&
+             last.vision.runtime_verified && last.decoder.runtime_verified, "last verified service metadata survives");
+      response.Clear();
+      lighton::project_native_result(malformed, 1, locrv1::LIGHTON_MODEL_0_8B, 0, &response);
+      const auto& failed = response.page_failure();
+      const bool deadline = finish == lighton::NativeFinish::deadline;
+      expect(failed.code() == (deadline ? locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT : locrv1::PAGE_FAILURE_CODE_INFERENCE) &&
+             failed.finish_reason() == (deadline ? locrv1::FINISH_REASON_DEADLINE : locrv1::FINISH_REASON_ENGINE_ERROR),
+             "partial failure retains typed code and finish reason");
+      expect(failed.generation_trace().text() == malformed.raw_text && failed.generation_trace().steps_size() == 1 &&
+             failed.partial_document().texts_size() == 1, "partial failure retains current output and tokens");
+      expect(failed.provenance().device() == "unverified" && failed.provenance().stages_size() == 0,
+             "partial failure cannot publish earlier successful splits");
+    }
+    malformed.finish = lighton::NativeFinish::end_token;
+    prefix.vision.device_name = prefix.decoder.device_name = "recovered";
+    lighton::detail::finalize_placement(malformed, last, mutex, [&] { return prefix; });
+    expect(last.vision.device_name == "recovered" && malformed.placement.decoder.device_name == "recovered",
+           "a complete subsequent page updates both snapshots");
   }
   Server server = start();
   expect(server.server != nullptr, "server started");
