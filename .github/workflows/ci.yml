@@ -98,7 +98,7 @@ jobs:
   metal-build:
     name: Native Metal service (compile only)
     if: github.server_url == 'https://github.com'
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
