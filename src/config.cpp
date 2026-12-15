@@ -38,8 +38,15 @@ Config load_config_from_env() {
   config.listen_address = env_or("GRPC_LIGHTON_LISTEN_ADDRESS", config.listen_address);
   config.models_dir = env_or("GRPC_LIGHTON_MODELS_DIR", config.models_dir);
   config.model = parse_model(env_or("GRPC_LIGHTON_MODEL", "0.8b"));
-  config.device = parse_device(env_or("GRPC_LIGHTON_DEVICE", "cpu"));
+  config.device = parse_backend_device(env_or("GRPC_LIGHTON_BACKEND", ""),
+                                       env_or("GRPC_LIGHTON_DEVICE", ""));
   config.threads = parse_threads(env_or("GRPC_LIGHTON_THREADS", std::to_string(config.threads)));
+  const auto observation = env_or("GRPC_LIGHTON_OBSERVE_PLACEMENT", "1");
+  if (observation != "0" && observation != "1")
+    throw std::invalid_argument("GRPC_LIGHTON_OBSERVE_PLACEMENT must be 0 or 1");
+  config.observe_placement = observation == "1";
+  if (!config.observe_placement && config.device.accelerated())
+    throw std::invalid_argument("GRPC_LIGHTON_OBSERVE_PLACEMENT=0 is allowed only on cpu");
   const auto diagnostic = env_or("GRPC_LIGHTON_DIAGNOSTIC_NO_ENGINE", "0");
   if (diagnostic != "0" && diagnostic != "1") throw std::invalid_argument("diagnostic mode must be 0 or 1");
   config.diagnostic_no_engine = diagnostic == "1";

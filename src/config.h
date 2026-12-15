@@ -18,10 +18,12 @@ struct Config {
   ai::pipestream::lightonocr::v1::LightonModel model =
       ai::pipestream::lightonocr::v1::LIGHTON_MODEL_0_8B;
   // GRPC_LIGHTON_DEVICE: cpu (default), openvino:GPU, openvino:GPU.<n> or
-  // openvino:CPU. One explicit device; anything else fails startup.
+  // openvino:CPU. With GRPC_LIGHTON_BACKEND=cuda, metal or sycl, an
+  // optional exact device name from that backend.
   DeviceSpec device;
   // GRPC_LIGHTON_THREADS: host threads for the ggml CPU backend, 1..256.
   int threads = 2;
+  bool observe_placement = true;
   bool diagnostic_no_engine = false;
   std::chrono::milliseconds transport_timeout{30000};
   uint32_t max_pages = 256;

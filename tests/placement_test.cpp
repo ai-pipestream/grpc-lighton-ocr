@@ -27,6 +27,22 @@ void expect(bool ok, const std::string& message) {
   failures++;
 }
 
+void accelerator_policy() {
+  for (const char* stage : {"vision", "decoder"}) {
+    lighton::StageExecution clean{1000, 0, 0};
+    clean.require_accelerator(stage);
+    auto mixed = clean;
+    ++mixed.cpu_ops;  // e.g. a single CPU op during late token decoding
+    for (const auto& bad : {mixed, lighton::StageExecution{1000, 0, 1},
+                           lighton::StageExecution{0, 0, 0}, lighton::StageExecution{0, 10, 0}}) {
+      bool rejected = false;
+      try { bad.require_accelerator(stage); }
+      catch (const std::runtime_error& e) { rejected = std::string_view(e.what()).starts_with(stage); }
+      expect(rejected, std::string(stage) + " must reject partial, absent, or misplaced execution");
+    }
+  }
+}
+
 ggml_context* metadata_context() {
   return ggml_init({ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true});
 }
@@ -233,6 +249,7 @@ int main() {
   // First: the device selection must precede every other use of ggml.
   openvino_fallback_is_named();
 #endif
+  accelerator_policy();
   classification_rules();
   scheduler_on_one_backend();
   if (failures != 0) return 1;

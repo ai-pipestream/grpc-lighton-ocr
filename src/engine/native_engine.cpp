@@ -1,9 +1,11 @@
 #include "engine/native_engine.h"
+#include "engine/inference_control.h"
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <vector>
+#include <unordered_map>
 #include <array>
 #include <algorithm>
 #include <cmath>
@@ -11,22 +13,18 @@
 #include <openssl/sha.h>
 #include "engine/placement.h"
 #include "ggml-backend.h"
+#include <openssl/evp.h>
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "stb_image.h"
 #include "vision/openvino_encoder.h"
+extern "C" void lighton_ggml_set_observer(
+    void (*observer)(ggml_backend_t, ggml_tensor*, void*), void* data);
 namespace lighton {
 namespace {
 using Clock = std::chrono::steady_clock;
-struct Control {
-  Clock::time_point deadline;
-  std::function<bool()> cancelled;
-  bool stop() const { return cancelled() || Clock::now() >= deadline; }
-  void check() const {
-    if (stop()) throw EngineError(EngineError::cancelled, "inference cancelled or deadline exceeded");
-  }
-};
+using detail::Control;
 // The ggml CPU backend calls its abort callback once after every node it
 // computes, so the call count is the number of decoder nodes the CPU ran.
 struct DecodeWatch {
@@ -41,12 +39,17 @@ bool abort_decode(void* p) {
 void verify(const std::string& file, const char* expected) {
   std::ifstream in(file, std::ios::binary);
   if (!in) throw std::runtime_error("missing configured model artifact: " + file);
-  SHA256_CTX context; SHA256_Init(&context);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1)
+    throw std::runtime_error("model artifact SHA256 initialization failed");
   std::array<char, 65536> bytes;
   while (in.read(bytes.data(), bytes.size()) || in.gcount())
-    SHA256_Update(&context, bytes.data(), in.gcount());
+    if (EVP_DigestUpdate(context.get(), bytes.data(), static_cast<size_t>(in.gcount())) != 1)
+      throw std::runtime_error("model artifact SHA256 update failed");
   if (!in.eof()) throw std::runtime_error("model artifact read failed: " + file);
-  unsigned char digest[SHA256_DIGEST_LENGTH]; SHA256_Final(digest, &context);
+  unsigned char digest[SHA256_DIGEST_LENGTH]; unsigned int size = 0;
+  if (EVP_DigestFinal_ex(context.get(), digest, &size) != 1 || size != SHA256_DIGEST_LENGTH)
+    throw std::runtime_error("model artifact SHA256 finalization failed");
   std::string hex; const char* digits = "0123456789abcdef";
   for (auto c : digest) { hex += digits[c >> 4]; hex += digits[c & 15]; }
   if (hex != expected) throw std::runtime_error("model artifact SHA256 mismatch: " + file);
@@ -75,37 +78,99 @@ struct NativeEngine::Impl {
   EngineInfo info;
   int threads = 2;
   ggml_backend_dev_t device = nullptr;  // nullptr: the ggml CPU backend
-  Control* active = nullptr;
   // llama keeps these pointers in the model's parameters, so they live here.
   std::array<ggml_backend_dev_t, 2> devices{};  // explicit list, null-terminated
   std::array<llama_model_tensor_buft_override, 2> on_device{};
   uint64_t decoder_cpu_nodes = 0;  // nodes the ggml CPU backend computed for the decoder
-  // Set only on an accelerator. They outlive the contexts that call them.
+  // Set only on OpenVINO. They outlive the contexts that call them.
   std::unique_ptr<PlacementRecorder> decoder_placement;
-  // The vision stage of an accelerator. mtmd still prepares the page and the
+  // The vision stage of OpenVINO. mtmd still prepares the page and the
   // prompt there, but its own encoder, which is host code, must not run: this
   // counts the nodes it computed.
   std::unique_ptr<vision::OpenvinoEncoder> encoder;
   uint64_t projector_host_nodes = 0;
   bool encoded = false;  // the encoder ran since the last reset
+  detail::EvaluationControl evaluation;
+  DeviceSpec spec;
+  bool observe_native = true;
+  struct Observation {
+    StageExecution execution;
+    ggml_backend_dev_t cpu_device = nullptr;
+    std::unordered_map<ggml_backend_dev_t, bool> cpu_devices;
+    void observe(ggml_backend_t backend, ggml_tensor* tensor, ggml_backend_dev_t requested) {
+      // Copies/views are not model arithmetic. Device accessibility says
+      // nothing about execution, especially for Metal/unified memory.
+      if (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_VIEW ||
+          tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_TRANSPOSE ||
+          tensor->op == GGML_OP_PERMUTE || tensor->op == GGML_OP_CPY ||
+          tensor->op == GGML_OP_CONT || tensor->op == GGML_OP_DUP) return;
+      const auto dev = ggml_backend_get_device(backend);
+      auto found = cpu_devices.find(dev);
+      if (found == cpu_devices.end()) {
+        const std::string_view registry = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        // CUDA get_type queries the driver. Cache classification, never execution
+        // counters: one driver query per device/stage/request rather than per op.
+        const bool is_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || registry == "BLAS";
+        found = cpu_devices.emplace(dev, is_cpu).first;
+      }
+      const bool cpu = found->second;
+      if (cpu) ++execution.cpu_ops;
+      else if (dev != requested) ++execution.other_device_ops;
+      if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
+        if (cpu) cpu_device = dev;
+        if (dev == requested) ++execution.device_matmuls;
+      }
+    }
+  } vision_observation, decoder_observation;
+  mutable std::mutex placement_mutex;
+  NativePlacementPair last;
+  static void observe(ggml_backend_t backend, ggml_tensor* tensor, void* opaque) {
+    auto& state = *static_cast<Impl*>(opaque);
+    // mtmd and llama use distinct graphs. The caller selects the stage at
+    // the encode/eval boundary below through stage-specific callbacks.
+    auto& target = state.evaluation.vision_active ? state.vision_observation : state.decoder_observation;
+    target.observe(backend, tensor, state.device);
+  }
+  // OpenVINO has independent evidence: the exported encoder checks the
+  // runtime graph and the decoder recorder checks weights and operations.
+  // Never infer its placement from mtmd scheduler activity.
+  NativePlacementPair snapshot() const {
+    if (spec.openvino()) {
+      const NativePlacement stage{spec.backend, ggml_backend_dev_description(device), spec.id,
+                                  true, spec.id == "CPU"};
+      return {stage, stage};
+    }
+    auto stage = [&](const Observation& observed) {
+      const bool cpu = !spec.accelerated();
+      const auto actual = cpu ? (observed.cpu_device ? observed.cpu_device :
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) : device;
+      return NativePlacement{spec.backend, ggml_backend_dev_description(actual), ggml_backend_dev_name(actual),
+                             cpu ? observed.cpu_device != nullptr : observed.execution.device_matmuls > 0,
+                             observed.execution.cpu_ops > 0};
+    };
+    return {stage(vision_observation), stage(decoder_observation)};
+  }
   std::unique_ptr<llama_model, decltype(&llama_model_free)> model{nullptr, llama_model_free};
   std::unique_ptr<mtmd_context, decltype(&mtmd_free)> vision{nullptr, mtmd_free};
   void load_vision(const EngineOptions& options);
-  llama_context_params context_params() const;
-  // Tokens or embeddings per decoder call. On an accelerator the prompt of a
+  llama_context_params context_params();
+  // Tokens or embeddings per decoder call. On OpenVINO the prompt of a
   // page goes in as one batch: on the Intel GPU the ggml OpenVINO backend
   // gives a different, incomplete reading when a page's embeddings arrive in
   // several batches (docs/vision-encoder.md).
-  int32_t batch_size() const { return device != nullptr ? static_cast<int32_t>(kContext) : 512; }
+  int32_t batch_size() const { return spec.openvino() ? static_cast<int32_t>(kContext) : 512; }
   void generate(const mtmd_bitmap* bitmap, uint32_t max_tokens, float temperature,
                 Control& control, NativeResult& result);
   int32_t prefill(llama_context* ctx, const mtmd_input_chunks* chunks, llama_pos* past);
   int32_t prefill_page(llama_context* ctx, const mtmd_input_chunk* chunk, llama_pos* past);
   void reset_placement();
-  std::string require_device_placement(bool require_both_stages);
+  std::string require_device_placement();
   void probe_placement();
 };
 void NativeEngine::Impl::reset_placement() {
+  vision_observation = {};
+  decoder_observation = {};
+  evaluation.vision_active = false;
   if (decoder_placement) decoder_placement->take();
   decoder_cpu_nodes = 0;
   projector_host_nodes = 0;
@@ -113,8 +178,16 @@ void NativeEngine::Impl::reset_placement() {
 }
 // Throws unless everything recorded since the last reset was on the device.
 // Returns the receipt. A no-op on the CPU backend.
-std::string NativeEngine::Impl::require_device_placement(bool require_both_stages) {
-  if (!decoder_placement) return {};
+std::string NativeEngine::Impl::require_device_placement() {
+  if (!spec.accelerated()) return {};
+  if (!spec.openvino()) {
+    const auto& vision_stage = vision_observation.execution;
+    const auto& decoder_stage = decoder_observation.execution;
+    vision_stage.require_accelerator("vision");
+    decoder_stage.require_accelerator("decoder");
+    return "vision: " + std::to_string(vision_stage.device_matmuls) + " device matmuls | decoder: " +
+           std::to_string(decoder_stage.device_matmuls) + " device matmuls, no host model computation";
+  }
   const PlacementReport decoder_report = decoder_placement->take();
   // The encoder checks its own placement when it compiles a page size and
   // throws there; what is left to check is that it, and not mtmd, encoded.
@@ -124,7 +197,7 @@ std::string NativeEngine::Impl::require_device_placement(bool require_both_stage
       decoder_report.summary() + ", " + std::to_string(decoder_cpu_nodes) + " nodes computed by the ggml CPU backend";
   const bool unobserved = !encoded || decoder_report.device_nodes == 0;
   if (projector_host_nodes == 0 && decoder_report.clean() && decoder_cpu_nodes == 0 &&
-      !(require_both_stages && unobserved))
+      !unobserved)
     return receipt;
   const std::string message = "inference left device " + info.device + ": " + receipt;
   std::cerr << "grpc-lighton-ocr placement violation: " << message << '\n';
@@ -143,7 +216,7 @@ void NativeEngine::Impl::probe_placement() {
   NativeResult result;
   reset_placement();
   generate(bitmap.get(), kProbeTokens, 0, control, result);
-  info.placement = require_device_placement(true);
+  info.placement = require_device_placement();
   const bool read = result.finish == NativeFinish::end_token &&
       std::ranges::all_of(kReferenceWords, [&](std::string_view word) {
         return result.text.find(word) != std::string::npos;
@@ -155,6 +228,11 @@ void NativeEngine::Impl::probe_placement() {
 NativeEngine::NativeEngine(const EngineOptions& options) : impl_(std::make_unique<Impl>()) {
   // Device first: a missing device must stop startup before any weight is
   // read, and ggml must learn the selection before its registry exists.
+  impl_->spec = options.device;
+  // Freeze observation policy before registration or loading any weights.
+  impl_->observe_native = !options.device.openvino() && options.observe_placement;
+  if (options.device.accelerated() && !options.observe_placement)
+    throw std::invalid_argument("GRPC_LIGHTON_OBSERVE_PLACEMENT=0 is allowed only on cpu");
   impl_->device = select_device(options.device);
   impl_->threads = options.threads;
   const ModelArtifacts& artifacts = artifacts_for(options.device);
@@ -170,6 +248,7 @@ NativeEngine::NativeEngine(const EngineOptions& options) : impl_(std::make_uniqu
   impl_->devices = {impl_->device, nullptr};
   auto params = llama_model_default_params();
   params.devices = impl_->devices.data();
+  if (!options.device.openvino()) params.split_mode = LLAMA_SPLIT_MODE_NONE;
   params.n_gpu_layers = accelerated ? -1 : 0;  // negative: every layer
   if (accelerated) {
     // llama keeps the input layer in host memory unless told otherwise.
@@ -181,26 +260,29 @@ NativeEngine::NativeEngine(const EngineOptions& options) : impl_(std::make_uniqu
   if (!impl_->model) throw std::runtime_error("native model load failed");
   impl_->load_vision(options);
   if (accelerated) impl_->probe_placement();
+  impl_->last = impl_->snapshot();
 }
-llama_context_params NativeEngine::Impl::context_params() const {
+llama_context_params NativeEngine::Impl::context_params() {
   auto cp = llama_context_default_params();
   cp.n_ctx = kContext; cp.n_batch = batch_size(); cp.n_ubatch = batch_size();
   cp.n_threads = threads; cp.n_threads_batch = threads;
   if (decoder_placement) {
     cp.cb_eval = PlacementRecorder::on_eval;
     cp.cb_eval_user_data = decoder_placement.get();
+  } else {
+    evaluation.configure_decoder(cp);
+    cp.offload_kqv = cp.op_offload = spec.accelerated();
   }
   return cp;
 }
-// mtmd always loads the projector file into host memory: it resizes and
-// normalizes the page and lays out the prompt. On the CPU engine it also
-// encodes. On an accelerator the exported encoder does, on that device, and
-// the decoder gets its placement recorder.
+// mtmd prepares the page and prompt everywhere. Only OpenVINO replaces
+// the mtmd graph with the exported encoder and uses the decoder recorder.
 void NativeEngine::Impl::load_vision(const EngineOptions& options) {
-  const bool accelerated = device != nullptr;
-  auto vp = mtmd_context_params_default(); vp.use_gpu = false; vp.device = nullptr;
+  auto vp = mtmd_context_params_default();
+  vp.use_gpu = spec.accelerated() && !spec.openvino();
+  vp.device = vp.use_gpu ? device : nullptr;
   vp.warmup = false; vp.n_threads = threads; vp.image_max_tokens = 2048;
-  if (accelerated) {
+  if (spec.openvino()) {
     const std::string xml = options.directory + "/" + kF16Encoder.xml, bin = options.directory + "/" + kF16Encoder.bin;
     verify(xml, kF16Encoder.xml_sha256); verify(bin, kF16Encoder.bin_sha256);
     const char* cache = std::getenv(kOpenvinoCacheEnv);
@@ -209,7 +291,7 @@ void NativeEngine::Impl::load_vision(const EngineOptions& options) {
     encoder = std::make_unique<vision::OpenvinoEncoder>(vision::EncoderOptions{
         .xml_path = xml,
         .bin_path = bin,
-        .device = options.device.openvino_device,
+        .device = spec.id,
         .cache_dir = cache == nullptr ? "" : cache,
         .precision = vision::EncoderPrecision::f32});
     info.vision_encoder_sha256 = kF16Encoder.bin_sha256;
@@ -219,11 +301,7 @@ void NativeEngine::Impl::load_vision(const EngineOptions& options) {
     vp.cb_eval = count_nodes;
     vp.cb_eval_user_data = &projector_host_nodes;
   } else {
-    vp.cb_eval_user_data = this;
-    vp.cb_eval = [](ggml_tensor*, bool ask, void* opaque) {
-      auto* state = static_cast<Impl*>(opaque);
-      return ask || state->active == nullptr || !state->active->stop();
-    };
+    evaluation.configure_vision(vp);
   }
   vision.reset(mtmd_init_from_file(projector.c_str(), model.get(), vp));
   if (!vision) throw std::runtime_error("native projector load failed");
@@ -247,7 +325,7 @@ int32_t NativeEngine::Impl::prefill_page(llama_context* ctx, const mtmd_input_ch
   encoded = true;
   if (embeddings.size() != mtmd_input_chunk_get_n_tokens(chunk) * encoder->out_hidden())
     throw std::runtime_error("vision encoder token count differs from the prompt layout");
-  active->check();
+  evaluation.active->check();
   return mtmd_helper_decode_image_chunk(vision.get(), ctx, chunk, embeddings.data(), *past, 0, batch_size(), past,
                                         nullptr, nullptr);
 }
@@ -258,6 +336,7 @@ int32_t NativeEngine::Impl::prefill(llama_context* ctx, const mtmd_input_chunks*
   if (!encoder) return mtmd_helper_eval_chunks(vision.get(), ctx, chunks, 0, 0, batch_size(), true, past);
   const size_t count = mtmd_input_chunks_size(chunks);
   for (size_t i = 0; i < count; ++i) {
+    evaluation.active->check();
     const mtmd_input_chunk* chunk = mtmd_input_chunks_get(chunks, i);
     const int32_t status = mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_IMAGE
         ? prefill_page(ctx, chunk, past)
@@ -268,6 +347,9 @@ int32_t NativeEngine::Impl::prefill(llama_context* ctx, const mtmd_input_chunks*
 }
 NativeEngine::~NativeEngine() = default;
 const EngineInfo& NativeEngine::info() const { return impl_->info; }
+NativePlacementPair NativeEngine::placement() const {
+  std::lock_guard lock(impl_->placement_mutex); return impl_->last;
+}
 NativeResult NativeEngine::infer(std::string_view bytes, uint32_t max_tokens, float temperature,
                                 uint32_t width, uint32_t height, std::function<bool()> cancelled) {
   std::unique_lock lock(impl_->mutex, std::try_to_lock);
@@ -300,15 +382,31 @@ NativeResult NativeEngine::infer(std::string_view bytes, uint32_t max_tokens, fl
   if (!bitmap) throw EngineError(EngineError::bad_image, "native image-buffer decode failed");
   impl_->reset_placement();
   impl_->generate(bitmap.get(), max_tokens, temperature, control, result);
-  impl_->require_device_placement(false);
+  // Includes every decode step and partial-output exits. Never publish a
+  // rejected page or let an interrupted request overwrite startup evidence.
+  impl_->require_device_placement();
+  result.placement = impl_->snapshot();
+  {
+    std::lock_guard placement_lock(impl_->placement_mutex);
+    impl_->last = result.placement;
+  }
   return result;
 }
 // Vision encode, prefill and sampling for one decoded page. Fills result and
 // sets its finish reason; throws for cancellation and for setup failures.
 void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens, float temperature,
                                   Control& control, NativeResult& result) {
-    active = &control;
-    struct ClearActive { Impl* state; ~ClearActive() { state->active = nullptr; } } clear{this};
+    evaluation.active = &control;
+    // The pinned scheduler submits splits on this calling thread. The
+    // observer is thread-local and must be cleared even on cancellation.
+    lighton_ggml_set_observer(observe_native ? Impl::observe : nullptr, this);
+    struct ClearActive {
+      Impl* state;
+      ~ClearActive() {
+        lighton_ggml_set_observer(nullptr, nullptr);
+        state->evaluation.active = nullptr;
+      }
+    } clear{this};
     auto cp = context_params();
     DecodeWatch watch{&control};
     struct KeepCount { Impl* state; DecodeWatch* watch; ~KeepCount() { state->decoder_cpu_nodes += watch->cpu_nodes; } }
@@ -328,7 +426,7 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
       throw std::runtime_error("native multimodal tokenization failed");
     if (mtmd_helper_get_n_tokens(chunks.get()) + max_tokens > cp.n_ctx)
       throw EngineError(EngineError::budget, "prompt exceeds context budget");
-    // A context per page, on every device. On an accelerator that also means
+    // A context per page, on every device. On OpenVINO that also means
     // the device backend compiles the text model's graphs for each page: it
     // frees them with its last instance, which is this context, and reusing
     // them across pages of different sizes crashed it (docs/vision-encoder.md).
@@ -336,10 +434,17 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
         llama_init_from_model(model.get(), cp), llama_free);
     llama_context* const ctx = page_context.get();
     if (ctx == nullptr) throw std::runtime_error("native decoder context failed");
+    control.check();
     llama_pos past = 0;
-    if (prefill(ctx, chunks.get(), &past)) {
-      control.check();
+    if (detail::checked_native_call(control, [&] { return prefill(ctx, chunks.get(), &past); })) {
       throw std::runtime_error("native multimodal prefill failed");
+    }
+    if (observe_native) {
+      if (spec.accelerated()) {
+        require_device_placement();
+      } else if (!vision_observation.cpu_device || !decoder_observation.cpu_device) {
+        throw std::runtime_error("model stage did not execute CPU arithmetic");
+      }
     }
     try {
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
@@ -356,9 +461,9 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
     bool complete = false;
     size_t trace_bytes = 0;
     for (uint32_t i = 0; i < max_tokens; ++i) {
-      if (control.cancelled()) throw EngineError(EngineError::cancelled, "client cancelled inference");
-      if (Clock::now() >= control.deadline) { result.finish = NativeFinish::deadline; return; }
+      control.check();
       llama_token token = llama_sampler_sample(sampler.get(), ctx, -1);
+      control.check();
       const float* logits = llama_get_logits_ith(ctx, -1);
       const int count = llama_vocab_n_tokens(vocab);
       const int top = static_cast<int>(std::max_element(logits, logits + count) - logits);
@@ -390,17 +495,18 @@ void NativeEngine::Impl::generate(const mtmd_bitmap* bitmap, uint32_t max_tokens
           !llama_batch_ext_set_output_logits(batch.get(), index, true))
         throw std::runtime_error("native batch setup failed");
       ++past;
-      if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
-        if (control.cancelled()) throw EngineError(EngineError::cancelled, "client cancelled inference");
-        result.finish = Clock::now() >= control.deadline ? NativeFinish::deadline : NativeFinish::engine_error;
+      if (detail::checked_native_call(control, [&] {
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+          })) {
+        result.finish = NativeFinish::engine_error;
         return;
       }
     }
-    if (!complete) result.finish = NativeFinish::token_limit;
-    return;
+    result.finish = detail::terminal_finish(control, complete);
     } catch (const EngineError& error) {
       if (error.kind == EngineError::cancelled) throw;
-      result.finish = error.kind == EngineError::budget ? NativeFinish::output_limit : NativeFinish::engine_error;
+      result.finish = error.kind == EngineError::budget ? NativeFinish::output_limit :
+          error.kind == EngineError::deadline ? NativeFinish::deadline : NativeFinish::engine_error;
       return;
     } catch (const std::exception&) {
       result.finish = NativeFinish::engine_error;

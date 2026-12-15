@@ -10,6 +10,7 @@
 
 #include "ai/pipestream/lightonocr/v1/lighton_ocr.grpc.pb.h"
 #include "config.h"
+#include "engine/inference_control.h"
 #include "service/lighton_service.h"
 
 namespace locrv1 = ai::pipestream::lightonocr::v1;
@@ -47,6 +48,80 @@ Server start(lighton::Config config = {}) {
 }  // namespace
 
 int main() {
+  {
+    lighton::detail::Control expired{lighton::detail::Clock::time_point::min(), [] { return false; }};
+    locrv1::PageFailure failure;
+    failure.mutable_provenance()->set_device("stale-device");
+    failure.mutable_provenance()->add_stages()->set_runtime_verified(true);
+    failure.mutable_generation_trace()->set_text("stale prior page");
+    bool threw = false;
+    try { expired.check(); }
+    catch (const lighton::EngineError& error) {
+      threw = true;
+      expect(error.kind == lighton::EngineError::deadline, "prefill deadline is not client cancellation");
+      lighton::project_engine_error(error, 2, &failure);
+    }
+    expect(threw, "expired control throws before native work");
+    expect(failure.page_no() == 2 && failure.code() == locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT,
+           "thrown internal deadline is a typed resource-limit page failure");
+    expect(failure.finish_reason() == locrv1::FINISH_REASON_DEADLINE, "thrown deadline finish reason");
+    expect(failure.provenance().stages_size() == 0 && failure.provenance().device() == "unverified",
+           "thrown deadline cannot reuse prior placement");
+    expect(!failure.has_generation_trace(), "thrown deadline cannot reuse prior generation");
+  }
+  for (const auto& backend : {"cpu", "cuda", "sycl", "metal"}) {
+    bool rejected = false;
+    try {
+      const auto spec = lighton::parse_backend_device(backend, "missing-native-device");
+      lighton::NativeEngine unavailable({"/nonexistent-models", spec});
+    } catch (const std::invalid_argument& error) {
+      rejected = std::string(backend) == "cpu" && std::string(error.what()).find("conflicts") != std::string::npos;
+    }
+    catch (const std::exception& error) {
+      rejected = std::string(error.what()).find("requested native backend/device unavailable") != std::string::npos;
+    }
+    expect(rejected, std::string(backend) + " unavailable device fails before reading model files");
+  }
+
+  for (const auto& spec : {lighton::parse_backend_device("cuda", "CUDA0"),
+                           lighton::parse_backend_device("metal", "MTL0"),
+                           lighton::parse_backend_device("sycl", "SYCL0"),
+                           lighton::parse_device("openvino:GPU")}) {
+    bool refused = false;
+    try { lighton::NativeEngine invalid({"/nonexistent-models", spec, 2, false}); }
+    catch (const std::invalid_argument& error) {
+      refused = std::string_view(error.what()).find("OBSERVE_PLACEMENT") != std::string_view::npos;
+    }
+    expect(refused, "engine rejects unobserved accelerators before device or model access");
+  }
+  {
+    using Backend = lighton::DeviceSpec::Backend;
+    lighton::EngineInfo engine{"openvino:GPU - test", lighton::kF16Artifacts.model_sha256,
+        lighton::kF16Artifacts.projector_sha256, lighton::kF16Encoder.bin_sha256, "probe"};
+    lighton::NativeResult result;
+    result.width = 1000; result.height = 300;
+    result.text = result.raw_text = "![text](0,0,1000,1000) INVOICE";
+    result.steps.push_back({7, 7, "INVOICE", -0.5f, -0.5f});
+    result.placement.vision = result.placement.decoder = {Backend::openvino, "test", "GPU", true, false};
+    locrv1::ParseDocumentResponse event;
+    lighton::project_native_result(result, 1, locrv1::LIGHTON_MODEL_0_8B, 0, &event, engine);
+    const auto& info = event.page_document().provenance();
+    expect(event.has_page_document() && info.device() == engine.device &&
+           info.vision_encoder_sha256() == lighton::kF16Encoder.bin_sha256 &&
+           info.model_sha256() == engine.model_sha256 && info.projector_sha256() == engine.projector_sha256,
+           "OpenVINO page retains original device and F16 artifact hashes");
+    expect(info.stages_size() == 2 && info.stages(0).stage() == locrv1::INFERENCE_STAGE_VISION &&
+           info.stages(1).stage() == locrv1::INFERENCE_STAGE_DECODER, "both stages alongside the encoder hash");
+    for (const auto& stage : info.stages())
+      expect(stage.backend() == locrv1::COMPUTE_BACKEND_OPENVINO && stage.runtime_verified() &&
+             stage.has_cpu_compute() && !stage.cpu_compute(), "OpenVINO accelerator execution is explicit");
+    locrv1::PageFailure failure;
+    lighton::project_engine_error({lighton::EngineError::inference, "failed"}, 1, &failure, engine);
+    expect(failure.provenance().stages_size() == 0 && failure.provenance().device() == "unverified" &&
+           failure.provenance().vision_encoder_sha256() == engine.vision_encoder_sha256,
+           "a failed request keeps the loaded artifacts without borrowing placement");
+  }
+
   for (bool four_b : {false, true}) {
     lighton::Config unavailable;
     unavailable.models_dir = "/nonexistent-lighton-models";
@@ -94,6 +169,14 @@ int main() {
            "token limit retains recoverable document");
     expect(response.page_failure().generation_trace().text() == malformed.raw_text,
            "token limit retains raw output");
+    malformed.finish = lighton::NativeFinish::deadline;
+    response.Clear();
+    lighton::project_native_result(malformed, 1, locrv1::LIGHTON_MODEL_0_8B, 0, &response);
+    expect(response.page_failure().code() == locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT &&
+           response.page_failure().finish_reason() == locrv1::FINISH_REASON_DEADLINE,
+           "returned deadline has the same typed resource-limit mapping");
+    expect(response.page_failure().generation_trace().text() == malformed.raw_text,
+           "returned deadline retains current request output");
   }
   Server server = start();
   expect(server.server != nullptr, "server started");

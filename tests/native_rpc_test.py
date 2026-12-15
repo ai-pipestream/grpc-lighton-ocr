@@ -78,9 +78,23 @@ try:
     result = events(response.stdout)
     pages = [e['pageDocument'] for e in result if 'pageDocument' in e]
     assert len(pages) == 2, result
+    # CPU observes its first graphs on demand. Accelerators must have
+    # verified both stages before accepting the first RPC.
+    observed = json.loads(call('GetServiceInfo', '{}', 5).stdout)['provenance']
+    for key in set(observed) | set(info['provenance']):
+        if key != 'stages' or device != 'cpu':
+            assert observed.get(key) == info['provenance'].get(key), key
+    assert len(observed['stages']) == 2
+    assert {s['stage'] for s in observed['stages']} == {'INFERENCE_STAGE_VISION', 'INFERENCE_STAGE_DECODER'}
+    for stage in observed['stages']:
+        assert stage['runtimeVerified'] and stage['deviceId'] and stage['deviceName'], stage
+        assert stage['cpuCompute'] == (expected_device in ('cpu', 'openvino:CPU')), stage
+        if expected_device.startswith('openvino:'):
+            assert stage['backend'] == 'COMPUTE_BACKEND_OPENVINO', stage
+            assert len(observed['visionEncoderSha256']) == 64
     for number, page in enumerate(pages, 1):
         assert page['pageNo'] == number
-        assert page['provenance'] == info['provenance']
+        assert page['provenance'] == observed
         document = page['document']
         text = ' '.join(next(iter(t.values()))['base']['text'] for t in document['texts'])
         assert all(word in text for word in ['INVOICE', '1042', '125.00', 'Paid']), text
