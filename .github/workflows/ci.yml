@@ -47,8 +47,13 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLIGHTON_WERROR=ON
-      - name: Build
-        run: cmake --build build --parallel 2
+      # Build the server and every C++ test in this CPU configuration.
+      # The default target also builds unused gRPC libraries and upstream tests.
+      - name: Build server and test executables
+        run: >-
+          cmake --build build --parallel 2 --target
+          grpc-lighton-ocr-server scheduler_stop_test inference_control_test
+          markdown_test service_test config_test placement_test
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
