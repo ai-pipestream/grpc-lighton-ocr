@@ -44,7 +44,7 @@ jobs:
           node -e 'if (!process.versions.bun) process.exit(1)'
       - uses: actions/checkout@v7
       - name: Install CMake and Ninja
-        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLIGHTON_WERROR=ON
       - name: Build

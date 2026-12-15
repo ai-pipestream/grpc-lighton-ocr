@@ -287,13 +287,11 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-  find_package(Python3 QUIET COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    foreach(check_name hardware_rpc_checks_test hardware_cancellation_checks_test)
-      add_test(NAME ${check_name} COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/${check_name}.py)
-    endforeach()
-  endif()
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  foreach(check_name hardware_rpc_checks_test hardware_cancellation_checks_test)
+    add_test(NAME ${check_name} COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/${check_name}.py)
+  endforeach()
 endif()
 
 # Explicit qualification gate: supplied models are required, never skipped.
