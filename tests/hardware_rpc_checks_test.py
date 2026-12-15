@@ -3,6 +3,7 @@ import copy
 import unittest
 
 from hardware_rpc_test import validate_output, validate_placement
+from shutdown_inference_test import validate_stream
 
 
 def placement():
@@ -15,7 +16,7 @@ def placement():
 def output():
     provenance = placement()
     events = []
-    text = "INVOICE 1042 125.00 Paid"
+    text = "INVOICE 1042 Total USD 125.00 Paid"
     for number in (1, 2):
         base = {"text": text, "selfRef": f"#/texts/{number - 1}", "prov": [{
             "pageNo": number, "charspan": {"end": len(text)},
@@ -77,6 +78,61 @@ class HardwareChecks(unittest.TestCase):
                     events[-2]["document"]["body"]["children"].reverse()
                 with self.assertRaises(ValueError):
                     validate_output(events, placement())
+
+
+class ShutdownChecks(unittest.TestCase):
+    shutdown = "ERROR:\n  Code: Unavailable\n  Message: Cancelling all calls\n"
+
+    def test_drain_and_cancellation(self):
+        first, second, _, trailer = output()
+        self.assertEqual(validate_stream([first, second, trailer], placement(), 2, 0, ""),
+                         "complete")
+        self.assertEqual(validate_stream([first], placement(), 2, 78, self.shutdown),
+                         "cancelled")
+
+    def test_invalid_completion(self):
+        first, second, folded, trailer = output()
+        for events in ([first, second], [first, trailer], [first, first, trailer],
+                       [first, trailer, second], [first, second, trailer, trailer],
+                       [first, folded, trailer], [first, {"pageFailure": {}}, trailer]):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                validate_stream(events, placement(), 2, 0, "")
+        for key in ("pages", "pagesOk", "pagesFailed"):
+            _, _, _, bad = output()
+            bad["complete"][key] = 1
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_stream([first, second, bad], placement(), 2, 0, "")
+
+    def test_invalid_cancellation(self):
+        first, second, folded, trailer = output()
+        for events in ([], [second], [first, second], [first, trailer],
+                       [first, second, trailer], [folded], [{"pageFailure": {}}]):
+            with self.subTest(events=events), self.assertRaises(ValueError):
+                validate_stream(events, placement(), 2, 78, self.shutdown)
+        for code, error in ((78, ""), (1, self.shutdown), (-9, self.shutdown),
+                            (78, self.shutdown.replace("Cancelling all calls", "EOF"))):
+            with self.subTest(code=code, error=error), self.assertRaises(ValueError):
+                validate_stream([first], placement(), 2, code, error)
+
+    def test_every_page_is_checked_in_both_outcomes(self):
+        for failure in ("text", "provenance", "traces", "finish", "failure"):
+            first, second, _, trailer = output()
+            page = second["pageDocument"]
+            if failure == "text":
+                base = page["document"]["texts"][0]["text"]["base"]
+                base["text"] = base["text"].replace("USD", "EUR")
+            elif failure == "provenance":
+                page["provenance"] = {}
+            elif failure == "traces":
+                page["document"]["generationTraces"] = []
+            elif failure == "finish":
+                page["finishReason"] = "FINISH_REASON_TOKEN_LIMIT"
+            else:
+                second = {"pageFailure": {}}
+            with self.subTest(failure=failure, outcome="complete"), self.assertRaises(ValueError):
+                validate_stream([first, second, trailer], placement(), 2, 0, "")
+            with self.subTest(failure=failure, outcome="cancelled"), self.assertRaises(ValueError):
+                validate_stream([first, second], placement(), 3, 78, self.shutdown)
 
 
 if __name__ == "__main__":

@@ -63,6 +63,17 @@ def validate_output(events, provenance):
             and trailer.get("pagesFailed", 0) == 0, "wrong page counts")
     pages = [event["pageDocument"] for event in events if "pageDocument" in event]
     require(len(pages) == 2, "missing page documents")
+    validate_pages(pages, provenance)
+    folded = [event["document"] for event in events if "document" in event]
+    require(len(folded) == 1, "expected one folded document")
+    refs = [next(iter(item.values()))["base"]["selfRef"]
+            for item in folded[0].get("texts", [])]
+    require(bool(refs) and len(refs) == len(set(refs)), "duplicate folded references")
+    require([child["ref"] for child in folded[0]["body"]["children"]] == refs,
+            "folded reading order differs from page order")
+
+
+def validate_pages(pages, provenance, *, expected_text=None):
     for number, page in enumerate(pages, 1):
         require(page.get("pageNo") == number, "page ordering changed")
         require(page.get("provenance") == provenance, "page runtime identity changed")
@@ -73,6 +84,8 @@ def validate_output(events, provenance):
         text = " ".join(base["text"] for base in bases)
         require(all(word in text for word in ("INVOICE", "1042", "125.00", "Paid")),
                 f"invoice content missing on page {number}: {text}")
+        if expected_text is not None:
+            require(" ".join(text.split()) == expected_text, f"wrong invoice on page {number}: {text}")
         # Hand-read locations in the authored 1000x300 raster. Permit line
         # or paragraph grouping, but not plausible text at unrelated boxes.
         for anchor, x, y in (("INVOICE", 140, 62), ("1042", 320, 62),
@@ -102,13 +115,6 @@ def validate_output(events, provenance):
                         "invalid Unicode span")
         traces = document.get("generationTraces", [])
         require(bool(traces) and bool(traces[0].get("steps")), "missing raw generation")
-    folded = [event["document"] for event in events if "document" in event]
-    require(len(folded) == 1, "expected one folded document")
-    refs = [next(iter(item.values()))["base"]["selfRef"]
-            for item in folded[0].get("texts", [])]
-    require(bool(refs) and len(refs) == len(set(refs)), "duplicate folded references")
-    require([child["ref"] for child in folded[0]["body"]["children"]] == refs,
-            "folded reading order differs from page order")
 
 
 def rpc(address, method, payload, timeout):
