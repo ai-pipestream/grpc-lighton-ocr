@@ -36,6 +36,14 @@ void append(std::string& out, const std::map<std::string, PlacementReport::Stray
 
 }  // namespace
 
+void StageExecution::require_accelerator(std::string_view stage) const {
+  if (device_matmuls == 0 || cpu_ops != 0 || other_device_ops != 0)
+    throw std::runtime_error(std::string(stage) + " placement violation: " +
+                             std::to_string(device_matmuls) + " selected-device matmuls, " +
+                             std::to_string(cpu_ops) + " CPU ops, " +
+                             std::to_string(other_device_ops) + " other-device ops");
+}
+
 std::string PlacementReport::summary() const {
   std::string out = std::to_string(device_nodes) + " compute nodes and " +
                     std::to_string(device_weights) + " weight tensors on the device";

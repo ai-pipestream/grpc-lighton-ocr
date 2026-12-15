@@ -35,11 +35,13 @@ int main() {
   using lighton::DeviceSpec;
   using lighton::parse_device;
 
+  ::unsetenv("GRPC_LIGHTON_BACKEND");
+  ::unsetenv("GRPC_LIGHTON_OBSERVE_PLACEMENT");
   expect(parse_device("cpu") == DeviceSpec{}, "cpu is the ggml CPU backend");
   expect(!parse_device("cpu").accelerated(), "cpu is not an accelerator");
   for (const char* id : {"GPU", "GPU.0", "GPU.1", "GPU.12", "CPU"}) {
     const DeviceSpec spec = parse_device(std::string("openvino:") + id);
-    expect(spec.backend == DeviceSpec::Backend::openvino && spec.openvino_device == id,
+    expect(spec.backend == DeviceSpec::Backend::openvino && spec.id == id,
            std::string("openvino:") + id + " keeps the device id exactly");
     expect(spec.accelerated() && spec.to_string() == std::string("openvino:") + id,
            std::string("openvino:") + id + " round-trips");
@@ -75,7 +77,7 @@ int main() {
   with_env("GRPC_LIGHTON_DEVICE", "openvino:GPU.1", [] {
     ::setenv("GRPC_LIGHTON_THREADS", "8", 1);
     const lighton::Config config = lighton::load_config_from_env();
-    expect(config.device.openvino_device == "GPU.1" && config.threads == 8, "device and threads come from the environment");
+    expect(config.device.id == "GPU.1" && config.threads == 8, "device and threads come from the environment");
     ::unsetenv("GRPC_LIGHTON_THREADS");
   });
   with_env("GRPC_LIGHTON_DEVICE", "openvino:AUTO", [] {
@@ -83,6 +85,38 @@ int main() {
   });
   with_env("GRPC_LIGHTON_THREADS", "0", [] {
     expect(!rejection([] { lighton::load_config_from_env(); }).empty(), "zero threads fail configuration");
+  });
+
+  for (const auto& [backend, id] : {std::pair{"cuda", "CUDA0"}, {"metal", "MTL0"}, {"sycl", "SYCL0"}}) {
+    with_env("GRPC_LIGHTON_BACKEND", backend, [&] {
+      const auto first = lighton::load_config_from_env();
+      expect(first.device.accelerated() && first.device.id.empty(), "first device of requested backend");
+      with_env("GRPC_LIGHTON_DEVICE", id, [&] {
+        const auto config = lighton::load_config_from_env();
+        expect(config.device.to_string() == std::string(backend) + ":" + id, "native backend and exact device");
+        expect(&lighton::artifacts_for(config.device) == &lighton::kBf16Artifacts, "native BF16 pair");
+        expect(config.observe_placement, "observation enabled by default");
+        with_env("GRPC_LIGHTON_OBSERVE_PLACEMENT", "0", [] {
+          expect(!rejection(lighton::load_config_from_env).empty(), "accelerator observation is mandatory");
+        });
+      });
+      for (const auto* invalid : {"cpu", "openvino:GPU", "CUDA0,CUDA1"})
+        with_env("GRPC_LIGHTON_DEVICE", invalid, [] {
+          expect(!rejection(lighton::load_config_from_env).empty(), "no device list or conflicting backend");
+        });
+    });
+  }
+  with_env("GRPC_LIGHTON_OBSERVE_PLACEMENT", "0", [] {
+    expect(!lighton::load_config_from_env().observe_placement, "CPU-only diagnostics can disable observation");
+    with_env("GRPC_LIGHTON_DEVICE", "openvino:GPU", [] {
+      expect(!rejection(lighton::load_config_from_env).empty(), "OpenVINO checks cannot be disabled");
+    });
+  });
+  with_env("GRPC_LIGHTON_OBSERVE_PLACEMENT", "false", [] {
+    expect(!rejection(lighton::load_config_from_env).empty(), "invalid observation mode fails startup");
+  });
+  with_env("GRPC_LIGHTON_BACKEND", "auto", [] {
+    expect(!rejection(lighton::load_config_from_env).empty(), "unknown backend fails startup");
   });
 
   // The CPU backend needs no device handle and reports itself as cpu.

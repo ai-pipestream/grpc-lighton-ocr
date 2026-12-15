@@ -38,7 +38,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # intel-opencl-icd is not needed to build or to run the in-build tests. It
 # lets the qualification tools kept in this stage (/out/tools) run on a GPU.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates cmake curl g++ git ninja-build pkg-config \
+        ca-certificates cmake curl g++ git ninja-build pkg-config python3 \
         ocl-icd-opencl-dev opencl-headers opencl-clhpp-headers intel-opencl-icd \
     && rm -rf /var/lib/apt/lists/*
 
@@ -71,7 +71,7 @@ RUN --mount=type=cache,id=grpc-lighton-ocr-ubuntu26-openvino2026.4.1-cxx23-grpc1
     && cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLIGHTON_WERROR=ON \
         -DLIGHTON_OPENVINO=ON \
     && cmake --build /build --target grpc-lighton-ocr-server markdown_test service_test \
-        config_test placement_test vision_encoder_test openvino_backend_test \
+        config_test placement_test inference_control_test scheduler_stop_test vision_encoder_test openvino_backend_test \
         export_vision_encoder vision_encoder_parity --parallel ${LIGHTON_BUILD_JOBS} \
     && ctest --test-dir /build --output-on-failure \
     && mkdir -p /out/licenses && cp LICENSE /out/licenses/grpc-lighton-ocr-LICENSE \

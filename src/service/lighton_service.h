@@ -14,6 +14,11 @@ namespace lighton {
 
 namespace locrv1 = ai::pipestream::lightonocr::v1;
 
+// Only non-transport errors reach this projection. No prior request placement
+// is available when infer throws, so the failure carries unverified placement.
+void project_engine_error(const EngineError& error, uint32_t page_no,
+                          locrv1::PageFailure* failure, const EngineInfo& engine = {});
+
 // Project native output without dropping raw tokens on parse/length failures.
 // engine names the device and artifacts for the provenance; the default is
 // the CPU engine.

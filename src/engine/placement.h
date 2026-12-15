@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 struct ggml_tensor;
@@ -10,6 +11,16 @@ struct ggml_backend_device;
 struct ggml_backend_buffer_type;
 
 namespace lighton {
+
+// Counts from the scheduler's submitted graphs. A single host op among
+// thousands of device matmuls is a placement failure, including late decode.
+struct StageExecution {
+  uint64_t device_matmuls = 0;
+  uint64_t cpu_ops = 0;
+  uint64_t other_device_ops = 0;
+
+  void require_accelerator(std::string_view stage) const;
+};
 
 // Where the scheduler put one stage of inference.
 struct PlacementReport {

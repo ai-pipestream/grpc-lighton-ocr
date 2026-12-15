@@ -4,8 +4,9 @@ A diskless streaming gRPC OCR service using native libllama/libmtmd and the
 LightOnOCR-3-0.8B checkpoint. Request images stay in RAM; inference uses
 no Python, subprocess, HTTP model server, or writable request directory.
 
-Only **0.8B** is enabled: on CPU by default, or on one Intel GPU with the
-OpenVINO image (see [Intel GPU](#intel-gpu-openvino)). The 4B enum remains on
+Only **0.8B** is enabled. CPU is the default. Accelerator builds support
+[Intel OpenVINO](#intel-gpu-openvino), [CUDA](#native-cuda),
+[Metal](docs/macos-metal-qualification.md) and [SYCL](docs/intel-sycl.md). The 4B enum remains on
 the wire but production startup rejects it. Table markup is retained as text; typed table extraction
 and continuation-block joining are unfinished. gRParse does not dial this
 service yet. Setting `GRPARSE_LIGHTON_OCR_TARGET` does not enable a route.
@@ -43,7 +44,7 @@ python tools/prepare_model.py /path/to/pinned/llama.cpp /path/to/models
 python tools/prepare_model.py /path/to/pinned/llama.cpp /path/to/models f16
 ```
 
-The first line writes the BF16 pair the CPU backend loads. The second writes
+The first line writes the BF16 pair for CPU, CUDA, Metal and SYCL. The second writes
 `model-f16.gguf` and `vision-f16.gguf` from the same source files, for OpenVINO
 devices only. Both pairs are pinned in `models/SHA256SUMS`.
 
@@ -75,7 +76,9 @@ docker run --rm --read-only --cap-drop ALL -p 50074:50074 \
 | `GRPC_LIGHTON_LISTEN_ADDRESS` | `0.0.0.0:50074` | gRPC listen address |
 | `GRPC_LIGHTON_MODELS_DIR` | `/models` | directory with the converted artifacts |
 | `GRPC_LIGHTON_MODEL` | `0.8b` | checkpoint; `4b` is rejected |
-| `GRPC_LIGHTON_DEVICE` | `cpu` | `cpu`, `openvino:GPU`, `openvino:GPU.<n>` or `openvino:CPU` |
+| `GRPC_LIGHTON_BACKEND` | unset | leave unset for OpenVINO or default CPU, or select `cpu`, `cuda`, `metal` or `sycl` |
+| `GRPC_LIGHTON_DEVICE` | backend default | `cpu`, `openvino:GPU`, `openvino:GPU.<n>` or `openvino:CPU`. For CUDA, Metal and SYCL use the exact ggml name or omit for the first matching device |
+| `GRPC_LIGHTON_OBSERVE_PLACEMENT` | `1` | `0` permits unverified CPU diagnostics only. Accelerator startup rejects it |
 | `GRPC_LIGHTON_THREADS` | `2` | host threads for the ggml CPU backend, 1..256 |
 | `GRPC_LIGHTON_DIAGNOSTIC_NO_ENGINE` | `0` | `1` boots without an engine |
 
@@ -202,6 +205,56 @@ vision encoder shares. The image creates `/var/cache/openvino` owned by 65532
 for a volume mounted there. `GGML_OPENVINO_DEVICE` is set by the server from
 `GRPC_LIGHTON_DEVICE`; a different value already in the environment fails
 startup.
+
+## Native CUDA
+
+Build both the mtmd vision encoder and llama decoder with `-DLIGHTON_CUDA=ON`.
+Select `GRPC_LIGHTON_BACKEND=cuda` and an exact native device name such as
+`GRPC_LIGHTON_DEVICE=CUDA0`. A missing backend/device fails startup; there is
+no automatic CPU fallback. `GRPC_LIGHTON_BACKEND=cpu` explicitly keeps both
+stages on CPU, including in a CUDA-enabled binary.
+
+```sh
+docker build -f Dockerfile.cuda --build-arg CUDA_ARCHITECTURES=89 \
+  -t grpc-lighton-ocr:cuda .
+docker run --rm --gpus all --read-only --cap-drop ALL -p 50074:50074 \
+  -e GRPC_LIGHTON_DEVICE=CUDA0 \
+  -v /absolute/path/to/models:/models:ro grpc-lighton-ocr:cuda
+```
+
+The CUDA recipe uses CUDA 13.2, GCC 14 and static pinned native dependencies.
+For an Orin-native ARM build select architecture `87`; this build option is
+not an Orin full-model qualification claim. The image still requires host
+NVIDIA driver/container support. Model files remain external and read-only.
+
+`InferenceProvenance.stages` reports observed vision and decoder arithmetic,
+actual native device identity and whether native CPU arithmetic was observed.
+Before listening, every accelerator runs the built-in invoice through vision,
+prefill and token decoding. Startup requires both stages on the selected
+device and a complete reading containing the expected invoice text. The
+native scheduler hook checks submitted operations without tensor readback.
+A missing stage, CPU model operation or operation on another accelerator
+fails the probe or the page, including during token generation. Host image
+preparation and sampling are outside model execution. OpenVINO keeps the
+separate encoder and decoder checks described above.
+
+Each page carries its own evidence. Service info reports the startup probe
+or the latest page that passed placement checks. CPU execution becomes
+verified after its first page. A failure before placement is established
+retains the loaded artifact hashes and reports an unverified device.
+
+```sh
+python3 tests/hardware_rpc_test.py --candidate localhost:51074 \
+  --cpu localhost:51075 --backend cuda --output /tmp/lighton-paired-new
+python3 tests/hardware_cancellation_test.py --address localhost:51074 \
+  --backend cuda --output /tmp/lighton-cancel-new
+```
+
+The paired gate requires matching artifacts/runtime/host, verified placement,
+known text at authored box locations, five warm repeated two-page requests and
+speedup over a separate explicit CPU server. The cancellation gate requires
+three active valid-stream cancellations followed by full text/geometry recovery;
+it does not infer mid-kernel interruption from client timing.
 
 ## Readiness and limits
 

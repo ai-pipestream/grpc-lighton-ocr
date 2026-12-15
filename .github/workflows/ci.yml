@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Build and test (GCC 15)
@@ -40,11 +44,16 @@ jobs:
           node -e 'if (!process.versions.bun) process.exit(1)'
       - uses: actions/checkout@v7
       - name: Install CMake and Ninja
-        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+        run: apt-get update && apt-get install -y --no-install-recommends cmake ninja-build python3
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLIGHTON_WERROR=ON
-      - name: Build
-        run: cmake --build build
+      # Build the server and every C++ test in this CPU configuration.
+      # The default target also builds unused gRPC libraries and upstream tests.
+      - name: Build server and test executables
+        run: >-
+          cmake --build build --parallel 2 --target
+          grpc-lighton-ocr-server scheduler_stop_test inference_control_test
+          markdown_test service_test config_test placement_test
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
@@ -68,6 +77,47 @@ jobs:
           tags: grpc-lighton-ocr:ci
       - name: Boot-proof the image
         run: ./scripts/smoke-test.sh grpc-lighton-ocr:ci
+
+  cuda-build:
+    name: Native CUDA image (compile and host tests)
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.cuda
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          push: false
+          build-args: |
+            CUDA_ARCHITECTURES=89
+            GRPC_LIGHTON_REVISION=${{ github.sha }}
+      # Host-only tests and a driver stub do not qualify CUDA execution.
+      # Real output, placement and recovery are tested on the target GPU.
+
+  metal-build:
+    name: Native Metal service (compile only)
+    if: github.server_url == 'https://github.com'
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Require native Apple Silicon
+        run: test "$(uname -m)" = arm64
+      - name: Install dependencies
+        run: brew install cmake ninja grpc protobuf openssl@3
+      - name: Configure and build
+        run: |
+          cmake -S . -B build-metal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DLIGHTON_METAL=ON -DLIGHTON_SYSTEM_GRPC=ON -DLIGHTON_WERROR=ON \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          cmake --build build-metal --parallel 2
+      # Actual M2 model/RPC tests remain a separate hardware gate.
 
   proto:
     name: buf lint and format

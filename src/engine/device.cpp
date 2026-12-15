@@ -40,7 +40,7 @@ bool gpu_id(std::string_view id) {
 }
 
 std::string selected_tag(const DeviceSpec& spec) {
-  return std::string(kOpenvinoEnv) + "=" + spec.openvino_device + " (selected)";
+  return std::string(kOpenvinoEnv) + "=" + spec.id + " (selected)";
 }
 
 std::string join(const std::vector<std::string>& values) {
@@ -52,7 +52,14 @@ std::string join(const std::vector<std::string>& values) {
 }  // namespace
 
 std::string DeviceSpec::to_string() const {
-  return backend == Backend::cpu ? "cpu" : "openvino:" + openvino_device;
+  switch (backend) {
+    case Backend::cpu: return "cpu";
+    case Backend::openvino: return "openvino:" + id;
+    case Backend::cuda: return "cuda:" + id;
+    case Backend::metal: return "metal:" + id;
+    case Backend::sycl: return "sycl:" + id;
+  }
+  throw std::invalid_argument("unknown backend");
 }
 
 DeviceSpec parse_device(std::string_view text) {
@@ -64,6 +71,22 @@ DeviceSpec parse_device(std::string_view text) {
     throw rejected(text, "names a device list or a routing device, which may run on the CPU");
   if (id != "CPU" && !gpu_id(id)) throw rejected(text, "is not a known OpenVINO device");
   return {DeviceSpec::Backend::openvino, std::string(id)};
+}
+
+DeviceSpec parse_backend_device(std::string_view backend, std::string_view device) {
+  if (backend.empty()) return device.empty() ? DeviceSpec{} : parse_device(device);
+  if (backend == "cpu") {
+    if (device.empty() || device == "cpu" || device == "CPU") return {};
+    throw rejected(device, "conflicts with GRPC_LIGHTON_BACKEND=cpu");
+  }
+  DeviceSpec::Backend kind;
+  if (backend == "cuda") kind = DeviceSpec::Backend::cuda;
+  else if (backend == "metal") kind = DeviceSpec::Backend::metal;
+  else if (backend == "sycl") kind = DeviceSpec::Backend::sycl;
+  else throw std::invalid_argument("GRPC_LIGHTON_BACKEND must be cpu, cuda, metal or sycl");
+  if (device.find_first_of(",:") != std::string_view::npos || device == "cpu" || device == "CPU")
+    throw std::invalid_argument("GRPC_LIGHTON_DEVICE must name one device of the selected native backend");
+  return {kind, std::string(device)};
 }
 
 bool openvino_built() {
@@ -87,22 +110,38 @@ std::vector<std::string> openvino_available_devices() {
 ggml_backend_device* select_device(const DeviceSpec& spec) {
   if (!spec.accelerated()) return nullptr;
   const std::string label = "GRPC_LIGHTON_DEVICE=" + spec.to_string();
+  if (!spec.openvino()) {
+    const std::string_view registry = spec.backend == DeviceSpec::Backend::cuda ? "CUDA" :
+                                      spec.backend == DeviceSpec::Backend::metal ? "MTL" : "SYCL";
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+      const auto candidate = ggml_backend_dev_get(i);
+      if (registry != ggml_backend_reg_name(ggml_backend_dev_backend_reg(candidate))) continue;
+      if (!spec.id.empty() && spec.id != ggml_backend_dev_name(candidate)) continue;
+      const auto type = ggml_backend_dev_type(candidate);
+      if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+      auto validation = ggml_backend_dev_init(candidate, nullptr);
+      if (!validation) throw std::runtime_error(label + ": requested device initialization failed");
+      ggml_backend_free(validation);
+      return candidate;
+    }
+    throw std::runtime_error("requested native backend/device unavailable: " + spec.to_string());
+  }
   if (!openvino_built())
     throw std::runtime_error(label + " needs the OpenVINO build of this server (Dockerfile.openvino)");
 
   // ggml takes the device from the environment once, when its registry is
   // built. A different value already there would be the one in force.
   if (const char* preset = std::getenv(kOpenvinoEnv);
-      preset != nullptr && preset != spec.openvino_device)
+      preset != nullptr && preset != spec.id)
     throw std::runtime_error(label + " conflicts with " + kOpenvinoEnv + "=" + preset);
 
   // Ask the runtime before ggml does: ggml ends the process with abort() on
   // a missing device, which gives the operator no usable status.
   const auto available = openvino_available_devices();
-  if (std::ranges::find(available, spec.openvino_device) == available.end())
-    throw std::runtime_error(label + ": OpenVINO device " + spec.openvino_device +
+  if (std::ranges::find(available, spec.id) == available.end())
+    throw std::runtime_error(label + ": OpenVINO device " + spec.id +
                              " is not available; available: " + join(available));
-  if (::setenv(kOpenvinoEnv, spec.openvino_device.c_str(), 1) != 0)
+  if (::setenv(kOpenvinoEnv, spec.id.c_str(), 1) != 0)
     throw std::runtime_error("cannot export the OpenVINO device selection");
 
   // The backend registers every OpenVINO device and marks the selected one
@@ -124,6 +163,7 @@ ggml_backend_device* select_device(const DeviceSpec& spec) {
 
 std::string describe_device(const DeviceSpec& spec, ggml_backend_device* device) {
   if (!spec.accelerated() || device == nullptr) return spec.to_string();
+  if (!spec.openvino()) return ggml_backend_dev_name(device);
   // ggml describes the device as "<selected tag> - <runtime device name>".
   std::string_view name = ggml_backend_dev_description(device);
   const std::string tag = selected_tag(spec) + " - ";

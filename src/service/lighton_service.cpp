@@ -70,10 +70,38 @@ grpc::Status exhausted(const std::string& message) {
   return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, message);
 }
 
-void provenance(const EngineInfo& engine, locrv1::InferenceProvenance* out) {
+locrv1::ComputeBackend compute_backend(DeviceSpec::Backend backend) {
+  switch (backend) {
+    case DeviceSpec::Backend::cpu: return locrv1::COMPUTE_BACKEND_CPU;
+    case DeviceSpec::Backend::cuda: return locrv1::COMPUTE_BACKEND_CUDA;
+    case DeviceSpec::Backend::metal: return locrv1::COMPUTE_BACKEND_METAL;
+    case DeviceSpec::Backend::sycl: return locrv1::COMPUTE_BACKEND_SYCL;
+    case DeviceSpec::Backend::openvino: return locrv1::COMPUTE_BACKEND_OPENVINO;
+  }
+  return locrv1::COMPUTE_BACKEND_UNSPECIFIED;
+}
+
+void provenance(const EngineInfo& engine, locrv1::InferenceProvenance* out,
+                const NativePlacementPair& pair = {}) {
   out->set_service_version("0.1.0"); out->set_backend_revision(kBackendRevision);
   out->set_model_revision(kModelRevision); out->set_model_sha256(engine.model_sha256);
-  out->set_projector_sha256(engine.projector_sha256); out->set_device(engine.device);
+  out->set_projector_sha256(engine.projector_sha256); out->clear_stages();
+  if (pair.decoder.device_id.empty()) {
+    out->set_device("unverified");
+  } else {
+    out->set_device(engine.device);
+    auto append = [&](locrv1::InferenceStage stage, const NativePlacement& placed) {
+      auto* placement = out->add_stages();
+      placement->set_stage(stage);
+      placement->set_backend(compute_backend(placed.backend));
+      placement->set_device_name(placed.device_name);
+      placement->set_device_id(placed.device_id);
+      placement->set_runtime_verified(placed.runtime_verified);
+      if (placed.runtime_verified) placement->set_cpu_compute(placed.cpu_compute);
+    };
+    append(locrv1::INFERENCE_STAGE_VISION, pair.vision);
+    append(locrv1::INFERENCE_STAGE_DECODER, pair.decoder);
+  }
   out->set_vision_encoder_sha256(engine.vision_encoder_sha256);
   std::array<char, 256> hostname{};
   if (::gethostname(hostname.data(), hostname.size() - 1) == 0) out->set_server_instance(hostname.data());
@@ -109,6 +137,19 @@ void offset_refs(google::protobuf::Message* message, int texts, int pictures) {
 
 }  // namespace
 
+void project_engine_error(const EngineError& error, uint32_t page_no,
+                          locrv1::PageFailure* failure, const EngineInfo& engine) {
+  failure->Clear();
+  failure->set_page_no(page_no);
+  failure->set_code(error.kind == EngineError::bad_image ? locrv1::PAGE_FAILURE_CODE_BAD_IMAGE :
+      error.kind == EngineError::budget || error.kind == EngineError::deadline ?
+          locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT : locrv1::PAGE_FAILURE_CODE_INFERENCE);
+  if (error.kind == EngineError::deadline)
+    failure->set_finish_reason(locrv1::FINISH_REASON_DEADLINE);
+  provenance(engine, failure->mutable_provenance());
+  failure->set_message(error.what());
+}
+
 void project_native_result(const NativeResult& result, uint32_t page_no,
                            locrv1::LightonModel model, uint64_t first_step,
                            locrv1::ParseDocumentResponse* event, const EngineInfo& engine) {
@@ -132,13 +173,13 @@ void project_native_result(const NativeResult& result, uint32_t page_no,
   document.add_generation_traces()->CopyFrom(trace);
   if (parsed && result.finish == NativeFinish::end_token) {
     auto* converted = event->mutable_page_document();
-    converted->set_page_no(page_no); provenance(engine, converted->mutable_provenance());
+    converted->set_page_no(page_no); provenance(engine, converted->mutable_provenance(), result.placement);
     converted->set_finish_reason(locrv1::FINISH_REASON_END_TOKEN);
     converted->mutable_document()->Swap(&document);
     return;
   }
   auto* failure = event->mutable_page_failure(); failure->set_page_no(page_no);
-  failure->mutable_generation_trace()->CopyFrom(trace); provenance(engine, failure->mutable_provenance());
+  failure->mutable_generation_trace()->CopyFrom(trace); provenance(engine, failure->mutable_provenance(), result.placement);
   if (parsed) failure->mutable_partial_document()->Swap(&document);
   switch (result.finish) {
     case NativeFinish::token_limit: failure->set_finish_reason(locrv1::FINISH_REASON_TOKEN_LIMIT); break;
@@ -158,7 +199,7 @@ LightOnOcrServiceImpl::LightOnOcrServiceImpl(Config config) : config_(std::move(
     if (config_.model != locrv1::LIGHTON_MODEL_0_8B)
       throw std::invalid_argument("only LightOnOCR-3-0.8B is qualified; 4B is unavailable");
     engine_ = std::make_unique<NativeEngine>(
-        EngineOptions{config_.models_dir, config_.device, config_.threads});
+        EngineOptions{config_.models_dir, config_.device, config_.threads, config_.observe_placement});
   }
 }
 
@@ -175,7 +216,7 @@ grpc::Status LightOnOcrServiceImpl::GetServiceInfo(grpc::ServerContext* /*contex
                                                    locrv1::GetServiceInfoResponse* response) {
   response->set_listen_address(config_.listen_address);
   response->set_engine_loaded(engine_loaded());
-  if (engine_loaded()) provenance(engine_->info(), response->mutable_provenance());
+  if (engine_loaded()) provenance(engine_->info(), response->mutable_provenance(), engine_->placement());
   response->set_model(config_.model);
   response->set_model_repo(model_repo(config_.model));
   return grpc::Status::OK;
@@ -267,12 +308,8 @@ grpc::Status LightOnOcrServiceImpl::ParseDocument(
             if (context->IsCancelled() || error.kind == EngineError::cancelled)
               return {grpc::StatusCode::CANCELLED, error.what()};
             if (error.kind == EngineError::busy) return exhausted(error.what());
-            auto* failure = event.mutable_page_failure(); failure->set_page_no(page.page_no());
-            failure->set_code(error.kind == EngineError::bad_image ? locrv1::PAGE_FAILURE_CODE_BAD_IMAGE :
-                error.kind == EngineError::budget ? locrv1::PAGE_FAILURE_CODE_RESOURCE_LIMIT :
-                locrv1::PAGE_FAILURE_CODE_INFERENCE);
-            provenance(engine_->info(), failure->mutable_provenance());
-            failure->set_message(error.what()); ++failed;
+            project_engine_error(error, page.page_no(), event.mutable_page_failure(), engine_->info());
+            ++failed;
           } catch (const std::exception&) {
             if (context->IsCancelled()) return {grpc::StatusCode::CANCELLED, "inference cancelled"};
             auto* failure = event.mutable_page_failure(); failure->set_page_no(page.page_no());
