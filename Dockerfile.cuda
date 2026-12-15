@@ -10,8 +10,12 @@ WORKDIR /src
 COPY . .
 ARG CUDA_ARCHITECTURES=87;89
 ARG TARGETARCH
+# Archive mtimes may precede cached objects. Refresh first-party inputs
+# before using a build cache shared across source revisions.
 RUN --mount=type=cache,id=lighton-cuda13.2-ubuntu24-gcc14-grpc1.83-f3586e66-${TARGETARCH},target=/build \
-    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    find /src/src /src/tests /src/cmake /src/proto -type f -exec touch {} + \
+    && touch /src/CMakeLists.txt \
+    && cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DLIGHTON_CUDA=ON -DBUILD_TESTING=ON -DLIGHTON_QUALIFICATION_MODELS= -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
     -DCMAKE_CUDA_HOST_COMPILER=g++-14 -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
     && cmake --build /build --parallel 2 \
